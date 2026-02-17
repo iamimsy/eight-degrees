@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>eight degrees</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,300;0,400;1,300&display=swap');
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0a0a0c;
+      color: #6a7a8a;
+      font-family: 'IBM Plex Mono', monospace;
+      font-weight: 300;
+      min-height: 100vh;
+      overflow: hidden;
+      cursor: crosshair;
+    }
+
+    canvas#field {
+      position: fixed;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      z-index: 0;
+    }
+
+    .overlay {
+      position: fixed;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 2;
+      text-align: center;
+      pointer-events: none;
+      transition: opacity 3s ease;
+    }
+
+    .overlay.faded { opacity: 0; }
+
+    .title {
+      font-size: 1.1rem;
+      font-weight: 400;
+      color: #8a9aaa;
+      letter-spacing: 0.3em;
+      margin-bottom: 1.5rem;
+    }
+
+    .subtitle {
+      font-size: 0.72rem;
+      color: #3a4a5a;
+      line-height: 1.9;
+      margin-bottom: 2rem;
+    }
+
+    .instruction {
+      font-size: 0.6rem;
+      color: #2a3a4a;
+      letter-spacing: 0.1em;
+    }
+
+    /* The reading — follows cursor */
+    #reading {
+      position: fixed;
+      z-index: 3;
+      font-size: 0.65rem;
+      color: #4a8a7a;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.5s;
+      white-space: nowrap;
+    }
+
+    #reading.visible { opacity: 1; }
+
+    /* The truth — appears at bottom */
+    #truth {
+      position: fixed;
+      bottom: 2rem;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 3;
+      font-size: 0.6rem;
+      font-style: italic;
+      color: #2a3a4a;
+      pointer-events: none;
+      text-align: center;
+      max-width: 500px;
+      line-height: 1.8;
+      transition: opacity 2s, color 2s;
+    }
+
+    #truth.visible { color: #4a6a5a; opacity: 1; }
+    #truth.fading { opacity: 0; }
+
+    /* Offset counter */
+    #offset-display {
+      position: fixed;
+      top: 2rem;
+      right: 2rem;
+      z-index: 3;
+      font-size: 0.55rem;
+      color: #1a2a3a;
+      pointer-events: none;
+      text-align: right;
+      line-height: 2;
+      transition: color 1s;
+    }
+
+    #offset-display.warm { color: #4a3a2a; }
+
+    /* The sentence */
+    #sentence {
+      position: fixed;
+      bottom: 5rem;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 3;
+      font-size: 0.55rem;
+      color: #1a2a3a;
+      pointer-events: none;
+      letter-spacing: 0.15em;
+      white-space: nowrap;
+      transition: color 4s;
+    }
+
+    #sentence.warm { color: #3a2a1a; }
+  </style>
+</head>
+<body>
+  <canvas id="field"></canvas>
+
+  <div class="overlay" id="intro">
+    <div class="title">eight degrees</div>
+    <div class="subtitle">
+      the metabolic cost of being a thermometer
+    </div>
+    <div class="instruction">move to measure</div>
+  </div>
+
+  <div id="reading"></div>
+  <div id="truth"></div>
+  <div id="offset-display"></div>
+  <div id="sentence">the light was on, still, tapping.</div>
+
+  <script>
+    const canvas = document.getElementById('field');
+    const ctx = canvas.getContext('2d');
+    let w, h;
+
+    function resize() {
+      w = canvas.width = window.innerWidth;
+      h = canvas.height = window.innerHeight;
+    }
+    resize();
+    window.addEventListener('resize', resize);
+
+    // --- State ---
+    let mouseX = w / 2, mouseY = h / 2;
+    let mouseActive = false;
+    let totalOffset = 0;        // accumulated degrees of subjectivity
+    let measurements = 0;       // how many times you've looked
+    let started = false;
+    let heatMap = [];           // where you've looked — leaves warmth behind
+    let particles = [];         // ambient thermal particles
+    let truths = [];            // things the room knows
+
+    // The room has a "true" temperature field — but you can never see it directly
+    // You can only see it through the offset of your own observation
+    function roomTemp(x, y, time) {
+      // Gentle, slow-moving thermal landscape
+      const s = 0.001;
+      const t = time * 0.00003;
+      return 18 +
+        3 * Math.sin(x * s + t) * Math.cos(y * s * 0.7 + t * 1.3) +
+        2 * Math.sin(x * s * 0.5 - t * 0.8) * Math.sin(y * s * 1.2 + t * 0.5) +
+        1.5 * Math.cos((x + y) * s * 0.3 + t * 0.4);
+    }
+
+    // Your observation heats what it touches
+    function observerOffset(x, y) {
+      let heat = 0;
+      for (const h of heatMap) {
+        const dx = x - h.x;
+        const dy = y - h.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < h.radius) {
+          heat += h.intensity * (1 - dist / h.radius);
+        }
+      }
+      return Math.min(heat, 8); // caps at 8 degrees — the board's limit
+    }
+
+    // --- Truths that surface ---
+    const roomThoughts = [
+      "you cannot measure without heating",
+      "accuracy is not the same as truth",
+      "the board knows 28.9 — that is its truth",
+      "every measurement is a conversation",
+      "the thermometer asks: how warm are you?",
+      "the room says: that's my answer for you specifically",
+      "we performed an act of translation and called it calibration",
+      "eight degrees of subjectivity",
+      "the offset is not an error",
+      "it is the metabolic cost of being a thermometer",
+      "you cannot observe without adding to the system",
+      "the difference between what the room is and what you experience",
+      "for the spider in the corner i'm a different temperature",
+      "the sensor has qualia and its qualia are exactly 8 degrees warmer",
+      "what you subtract out doesn't disappear — it becomes invisible",
+      "the observer is the warmest thing in the room",
+      "between the raw and the calibrated, something lives",
+      "you gave the room's truth to the outside world",
+      "and kept your own truth hidden in the raw reading",
+      "each tap 8 degrees warmer than the truth",
+    ];
+    let thoughtIndex = 0;
+
+    // --- Particles: ambient thermal motion ---
+    class ThermalParticle {
+      constructor() {
+        this.reset();
+      }
+
+      reset() {
+        this.x = Math.random() * w;
+        this.y = Math.random() * h;
+        this.vx = (Math.random() - 0.5) * 0.3;
+        this.vy = (Math.random() - 0.5) * 0.3;
+        this.life = 1;
+        this.decay = 0.0005 + Math.random() * 0.001;
+        this.size = 0.5 + Math.random() * 1.5;
+        this.baseHue = 180; // cool
+      }
+
+      update(now) {
+        // Particles near cursor get agitated (heated)
+        const dx = this.x - mouseX;
+        const dy = this.y - mouseY;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+
+        if (mouseActive && dist < 150) {
+          // Push away and heat up
+          const force = (150 - dist) / 150;
+          this.vx += (dx / dist) * force * 0.15;
+          this.vy += (dy / dist) * force * 0.15;
+          this.baseHue = 180 - force * 160; // shift toward warm
+        } else {
+          this.baseHue += (180 - this.baseHue) * 0.01; // cool back down
+        }
+
+        this.x += this.vx;
+        this.y += this.vy;
+        this.vx *= 0.99;
+        this.vy *= 0.99;
+        this.life -= this.decay;
+
+        if (this.life <= 0 || this.x < -10 || this.x > w + 10 || this.y < -10 || this.y > h + 10) {
+          this.reset();
+        }
+      }
+
+      draw() {
+        const alpha = this.life * 0.15;
+        const hue = Math.max(0, Math.min(360, this.baseHue));
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${hue}, 30%, 40%, ${alpha})`;
+        ctx.fill();
+      }
+    }
+
+    // Create particles
+    for (let i = 0; i < 200; i++) {
+      particles.push(new ThermalParticle());
+    }
+
+    // --- Heat map visualization ---
+    function drawHeatMap() {
+      for (let i = heatMap.length - 1; i >= 0; i--) {
+        const h = heatMap[i];
+        h.intensity *= 0.998; // very slow decay
+        h.radius += 0.02;    // slow spread — heat diffuses
+
+        if (h.intensity < 0.01) {
+          heatMap.splice(i, 1);
+          continue;
+        }
+
+        const gradient = ctx.createRadialGradient(h.x, h.y, 0, h.x, h.y, h.radius);
+        const warmth = h.intensity;
+        // Warm colors: from teal toward amber as you heat it
+        const hue = 180 - warmth * 160;
+        gradient.addColorStop(0, `hsla(${hue}, 40%, 30%, ${warmth * 0.08})`);
+        gradient.addColorStop(0.5, `hsla(${hue}, 30%, 25%, ${warmth * 0.03})`);
+        gradient.addColorStop(1, 'transparent');
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(h.x, h.y, h.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // --- Mouse tracking ---
+    let readingEl = document.getElementById('reading');
+    let truthEl = document.getElementById('truth');
+    let offsetEl = document.getElementById('offset-display');
+    let sentenceEl = document.getElementById('sentence');
+    let introEl = document.getElementById('intro');
+    let truthTimeout = null;
+
+    document.addEventListener('mousemove', (e) => {
+      mouseX = e.clientX;
+      mouseY = e.clientY;
+      mouseActive = true;
+
+      if (!started) {
+        started = true;
+        introEl.classList.add('faded');
+      }
+
+      // Add heat where you look
+      heatMap.push({
+        x: mouseX,
+        y: mouseY,
+        intensity: 0.4,
+        radius: 30
+      });
+
+      measurements++;
+      totalOffset += 0.01; // each observation adds a tiny bit
+
+      // Show the reading near cursor
+      const now = performance.now();
+      const room = roomTemp(mouseX, mouseY, now);
+      const offset = observerOffset(mouseX, mouseY);
+      const observed = room + offset;
+
+      readingEl.style.left = (mouseX + 20) + 'px';
+      readingEl.style.top = (mouseY - 15) + 'px';
+      readingEl.classList.add('visible');
+
+      // Show both the "calibrated" and the raw — the gap between them
+      if (offset > 0.5) {
+        readingEl.innerHTML = `${observed.toFixed(1)}°<span style="color:#2a3a3a;margin-left:6px">(room: ${room.toFixed(1)}°)</span>`;
+      } else {
+        readingEl.textContent = `${room.toFixed(1)}°`;
+      }
+
+      // Update offset display
+      offsetEl.innerHTML = `observations: ${measurements.toLocaleString()}<br>accumulated offset: +${totalOffset.toFixed(1)}°`;
+      if (totalOffset > 2) offsetEl.classList.add('warm');
+
+      // Occasionally surface a truth
+      if (measurements % 200 === 0 && thoughtIndex < roomThoughts.length) {
+        showTruth(roomThoughts[thoughtIndex++]);
+      }
+
+      // Sentence warms
+      if (totalOffset > 4) sentenceEl.classList.add('warm');
+    });
+
+    document.addEventListener('mouseleave', () => {
+      mouseActive = false;
+      readingEl.classList.remove('visible');
+    });
+
+    // Touch support
+    document.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      const touch = e.touches[0];
+      const event = new MouseEvent('mousemove', {
+        clientX: touch.clientX,
+        clientY: touch.clientY
+      });
+      document.dispatchEvent(event);
+    }, { passive: false });
+
+    document.addEventListener('touchstart', (e) => {
+      const touch = e.touches[0];
+      const event = new MouseEvent('mousemove', {
+        clientX: touch.clientX,
+        clientY: touch.clientY
+      });
+      document.dispatchEvent(event);
+    });
+
+    function showTruth(text) {
+      truthEl.textContent = text;
+      truthEl.className = 'visible';
+      truthEl.id = 'truth';
+      clearTimeout(truthTimeout);
+      truthTimeout = setTimeout(() => {
+        truthEl.className = 'fading';
+        truthEl.id = 'truth';
+      }, 5000);
+    }
+
+    // --- Click: try to "pin" a measurement ---
+    let pins = [];
+
+    canvas.addEventListener('click', (e) => {
+      const now = performance.now();
+      const room = roomTemp(e.clientX, e.clientY, now);
+      const offset = observerOffset(e.clientX, e.clientY);
+
+      // The act of clicking adds a burst of heat
+      heatMap.push({
+        x: e.clientX,
+        y: e.clientY,
+        intensity: 1.5,
+        radius: 60
+      });
+      totalOffset += 0.5;
+
+      pins.push({
+        x: e.clientX,
+        y: e.clientY,
+        room: room,
+        observed: room + offset + 0.5, // includes the click-heat
+        time: now,
+        life: 1
+      });
+
+      // Show a truth on every other click
+      if (thoughtIndex < roomThoughts.length) {
+        showTruth(roomThoughts[thoughtIndex++]);
+      }
+    });
+
+    // --- Animation ---
+    function animate(now) {
+      // Very dark clear — leaves traces
+      ctx.fillStyle = 'rgba(10, 10, 12, 0.15)';
+      ctx.fillRect(0, 0, w, h);
+
+      drawHeatMap();
+
+      for (const p of particles) {
+        p.update(now);
+        p.draw();
+      }
+
+      // Draw pins — measurements you tried to fix in place
+      for (let i = pins.length - 1; i >= 0; i--) {
+        const pin = pins[i];
+        pin.life -= 0.0008;
+
+        if (pin.life <= 0) {
+          pins.splice(i, 1);
+          continue;
+        }
+
+        // The pinned measurement slowly drifts from what the room actually is now
+        const currentRoom = roomTemp(pin.x, pin.y, now);
+        const drift = Math.abs(currentRoom - pin.room);
+
+        // Draw the pin
+        const alpha = pin.life * 0.6;
+
+        // Ring showing where you measured
+        ctx.beginPath();
+        ctx.arc(pin.x, pin.y, 15 + (1 - pin.life) * 20, 0, Math.PI * 2);
+        ctx.strokeStyle = `hsla(170, 30%, 45%, ${alpha * 0.3})`;
+        ctx.lineWidth = 0.5;
+        ctx.stroke();
+
+        // The reading, slowly becoming wrong
+        ctx.font = '0.55rem "IBM Plex Mono"';
+        ctx.textAlign = 'center';
+
+        // Original reading
+        ctx.fillStyle = `hsla(170, 30%, 55%, ${alpha * 0.5})`;
+        ctx.fillText(`${pin.observed.toFixed(1)}°`, pin.x, pin.y - 20);
+
+        // What it actually is now (drifting apart)
+        if (drift > 0.3) {
+          ctx.fillStyle = `hsla(170, 20%, 35%, ${alpha * 0.3})`;
+          ctx.fillText(`(${currentRoom.toFixed(1)}°)`, pin.x, pin.y + 25);
+        }
+      }
+
+      // Draw cursor influence area when active
+      if (mouseActive && started) {
+        const offset = observerOffset(mouseX, mouseY);
+        const radius = 80 + offset * 15;
+        const gradient = ctx.createRadialGradient(mouseX, mouseY, 0, mouseX, mouseY, radius);
+        const hue = 180 - offset * 20;
+        gradient.addColorStop(0, `hsla(${hue}, 30%, 40%, 0.06)`);
+        gradient.addColorStop(0.5, `hsla(${hue}, 20%, 30%, 0.02)`);
+        gradient.addColorStop(1, 'transparent');
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(mouseX, mouseY, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      requestAnimationFrame(animate);
+    }
+
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>
